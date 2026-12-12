@@ -287,21 +287,23 @@ def compute_similarity(img1_path, img2_path):
 
 
 def select_daily_reward(driver, wait):
-    """新版每日签到弹窗：在“选择今日奖励”中点选 500 积分（每天可任选一种奖励）"""
-    # 用 JS textContent 检测弹窗标题，兼容 Vuetify 把文字拆到多个子节点的情况
+    """新版每日签到弹窗：在"选择今日奖励"中点选 500 积分（每天可任选一种奖励）"""
+    def popup_visible(d):
+        # 用 JS textContent 检测弹窗标题，兼容 Vuetify 把文字拆到多个子节点
+        return d.execute_script(
+            "return Array.from(document.querySelectorAll('*'))"
+            ".some(function(el){return el.children.length===0 && "
+            "(el.textContent||'').indexOf('选择今日奖励')>=0;})")
+
     try:
-        WebDriverWait(driver, 12, poll_frequency=0.25).until(
-            lambda d: d.execute_script(
-                "return Array.from(document.querySelectorAll('*'))"
-                ".some(function(el){return el.children.length===0 && "
-                "(el.textContent||'').indexOf('选择今日奖励')>=0;})")
-        )
+        WebDriverWait(driver, 12, poll_frequency=0.25).until(popup_visible)
     except TimeoutException:
         logger.info("未出现奖励选择弹窗，跳过选择步骤")
         return
     logger.info("检测到'选择今日奖励'弹窗，准备选择 500 积分")
 
-    clicked = driver.execute_script(r"""
+    # 用 JS 定位"500 积分"文字节点并打标记，再由 Selenium 真实点击
+    marked = driver.execute_script(r"""
         var all = Array.from(document.querySelectorAll('*'));
         var best = null;
         for (var i = 0; i < all.length; i++) {
@@ -312,39 +314,43 @@ def select_daily_reward(driver, wait):
             }
         }
         if (!best) { return false; }
-        // 从最内层文字元素向上找一个不含“抽奖”的可点击容器；找不到就直接点文字元素（事件冒泡）
-        var card = best.el;
-        while (card && card !== document.body) {
-            var ct = card.textContent || '';
-            var cls = (typeof card.className === 'string') ? card.className : '';
-            var clickable = /card|option|item|btn|button|choose|reward/i.test(cls)
-                         || card.tagName === 'BUTTON' || card.tagName === 'A'
-                         || card.getAttribute('role') === 'button';
-            if (clickable && ct.indexOf('抽奖') < 0) { break; }
-            card = card.parentElement;
-        }
-        if (!card || card === document.body) { card = best.el; }
-        card.scrollIntoView({block: 'center'});
-        card.click();
+        best.el.setAttribute('data-rainyun-reward', '500');
         return true;
     """)
-    if clicked:
-        logger.info("已选择 500 积分作为今日奖励")
-        time.sleep(2)
-        try:
-            still = driver.execute_script(
-                "return Array.from(document.querySelectorAll('*'))"
-                ".some(function(el){return el.children.length===0 && "
-                "(el.textContent||'').indexOf('选择今日奖励')>=0;})")
-            if still:
-                from selenium.webdriver.common.keys import Keys
-                driver.switch_to.active_element.send_keys(Keys.ESCAPE)
-                time.sleep(1)
-                logger.info("弹窗仍显示，已尝试 Esc 关闭")
-        except Exception:
-            pass
-    else:
+    if not marked:
         logger.error("未能找到 500 积分选项，签到可能未完成")
+        return
+
+    # 关键修复：必须用 Selenium 真实鼠标点击（isTrusted=true 事件）。
+    # Vuetify 卡片不响应 JS .click()；且旧版点完按 Esc 会直接取消签到。
+    from selenium.webdriver.common.action_chains import ActionChains
+    selectors = ["[data-rainyun-reward='500']"]
+    # 备选：把标记上移一级到卡片容器，覆盖"点击处理器绑在卡片上"的情况
+    driver.execute_script(r"""
+        var el = document.querySelector("[data-rainyun-reward='500']");
+        if (el && el.parentElement) { el.parentElement.setAttribute('data-rainyun-card', '500'); }
+    """)
+    selectors.append("[data-rainyun-card='500']")
+
+    for sel in selectors:
+        try:
+            target = WebDriverWait(driver, 5).until(
+                lambda d: d.find_element(By.CSS_SELECTOR, sel))
+            driver.execute_script("arguments[0].scrollIntoView({block:'center'});", target)
+            time.sleep(0.5)
+            ActionChains(driver).move_to_element(target).pause(0.3).click().perform()
+            logger.info(f"已真实点击 500 积分选项: {sel}")
+            time.sleep(2.5)
+            if not popup_visible(driver):
+                logger.info("500 积分已选中，弹窗关闭，签到成功")
+                return
+            logger.info("弹窗仍在，尝试下一个点击目标")
+        except Exception as e:
+            logger.warning(f"点击目标 {sel} 失败: {e}")
+
+    # 不再按 Esc（Esc 会取消选择）。弹窗仍在只告警，交由后续流程继续。
+    if popup_visible(driver):
+        logger.warning("点击后弹窗仍显示，500 积分选择可能未生效，请检查积分余额")
 
 
 def sign_in_account(user, pwd, debug=False, headless=False):
