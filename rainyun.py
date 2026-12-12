@@ -293,7 +293,9 @@ def select_daily_reward(driver, wait):
     关键：Vuetify 关闭弹窗后 DOM 节点仍留在页面里，必须用可见性判断，
     不能只用 textContent，否则会误判"弹窗仍在"而重复点击（选中又被取消）。
     """
-    # 判定"可见的"奖励弹窗容器（有实际尺寸且 offsetParent 非 null）
+    # 判定"可见的"奖励弹窗容器（有实际尺寸且在视口内）。
+    # 注意：Vuetify 弹窗常用 position:fixed 挂在 body 下，offsetParent 恒为 null，
+    # 不能再用 offsetParent 判断，改用 rect 在视口内 + visibility/display。
     FIND_POPUP_JS = r"""
         var all = Array.from(document.querySelectorAll('*'));
         for (var i = 0; i < all.length; i++) {
@@ -301,7 +303,10 @@ def select_daily_reward(driver, wait):
             var t = (el.textContent || '').replace(/\s+/g, '');
             if (t.indexOf('选择今日奖励') < 0) continue;
             var r = el.getBoundingClientRect();
-            if (r.width > 120 && r.height > 120 && el.offsetParent !== null) return el;
+            var st = getComputedStyle(el);
+            if (r.width > 120 && r.height > 120 && r.bottom > 0 && r.right > 0
+                && r.top < window.innerHeight && r.left < window.innerWidth
+                && st.visibility !== 'hidden' && st.display !== 'none') return el;
         }
         return null;
     """
@@ -443,7 +448,8 @@ def handle_click_verify_popup(driver, wait):
             var t = (el.textContent || '').replace(/\\s+/g, '');
             if (t.indexOf('点击验证') < 0) continue;
             var r = el.getBoundingClientRect();
-            if (r.width > 150 && r.height > 60 && el.offsetParent !== null) return el;
+            if (r.width > 150 && r.height > 60 && r.bottom > 0 && r.right > 0
+                && r.top < window.innerHeight && r.left < window.innerWidth) return el;
         }
         return null;
     """
