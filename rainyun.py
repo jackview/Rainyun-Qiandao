@@ -410,6 +410,158 @@ def select_daily_reward(driver, wait):
         logger.warning("弹窗仍可见，签到可能未完成（DOM 已在上方日志打印）")
 
 
+def handle_click_verify_popup(driver, wait):
+    """新版站内“人机验证”弹窗：弹窗标题“人机验证”，内容是一个
+    checkbox + 文案“点击验证”。点击 checkbox 后勾选、弹窗自动关闭。
+
+    该弹窗可能出现在顶层文档，也可能包在 iframe 里（如 tcaptcha_iframe_dy
+    之外的普通 iframe）；两层都尝试。判定“弹窗可见”用 JS 量尺寸，避免
+    Vuetify 关闭后残留 DOM 导致误判。
+    """
+    FIND_VERIFY_JS = r"""
+        var all = Array.from(document.querySelectorAll('*'));
+        for (var i = 0; i < all.length; i++) {
+            var el = all[i];
+            var t = (el.textContent || '').replace(/\\s+/g, '');
+            if (t.indexOf('点击验证') < 0) continue;
+            var r = el.getBoundingClientRect();
+            if (r.width > 150 && r.height > 60 && el.offsetParent !== null) return el;
+        }
+        return null;
+    """
+
+    def popup_visible(d):
+        try:
+            return d.execute_script("return (" + FIND_VERIFY_JS + ") !== null;")
+        except Exception:
+            return False
+
+    # 1) 先在当前文档找；2) 找不到再翻所有 iframe；3) 仍找不到则视为未触发
+    switched_frame = None
+    if not popup_visible(driver):
+        for fr in driver.find_elements(By.TAG_NAME, "iframe"):
+            try:
+                driver.switch_to.frame(fr)
+                if popup_visible(driver):
+                    switched_frame = fr
+                    logger.info("人机验证弹窗位于 iframe 内，已切入")
+                    break
+                driver.switch_to.default_content()
+            except Exception:
+                driver.switch_to.default_content()
+
+    if not popup_visible(driver):
+        if switched_frame is not None:
+            driver.switch_to.default_content()
+        logger.info("未出现'点击验证'人机弹窗，跳过")
+        return
+
+    logger.info("检测到站内'人机验证/点击验证'弹窗，准备点击 checkbox")
+
+    # 把弹窗 DOM 打进日志便于诊断
+    try:
+        dom = driver.execute_script(
+            "var e=(" + FIND_VERIFY_JS + ");return e?e.outerHTML.slice(0,4000):'NULL';")
+        logger.info("人机验证弹窗DOM: %s", dom)
+    except Exception:
+        pass
+
+    # 定位 checkbox：优先 label/文字“点击验证”的可点击祖先，其次可见的
+    # checkbox 型 input，兜底点弹窗中心
+    clicked = False
+    try:
+        target = driver.execute_script(r"""
+            var popup = FIND_POPUP_MARKER;
+            if (!popup) return null;
+            var scope = [popup];
+            for (var i = 0; i < popup.querySelectorAll('*').length; i++) {}
+            var els = [popup].concat(Array.from(popup.querySelectorAll('*')));
+            // 1. checkbox 型 input
+            for (var i = 0; i < els.length; i++) {
+                var e = els[i];
+                var tag = e.tagName;
+                var cls = (typeof e.className === 'string') ? e.className : '';
+                var typ = (e.getAttribute('type') || '').toLowerCase();
+                if ((tag === 'INPUT' && (typ === 'checkbox' || cls.indexOf('checkbox') >= 0))
+                    || /checkbox/i.test(cls)) {
+                    var r = e.getBoundingClientRect();
+                    if (r.width > 5 && r.height > 5) return e;
+                }
+            }
+            // 2. “点击验证”文字的可点击祖先
+            for (var i = 0; i < els.length; i++) {
+                var e = els[i];
+                if (e.children.length !== 0) continue;
+                var t = (e.textContent || '').replace(/\\s+/g, '');
+                if (t.indexOf('点击验证') >= 0) {
+                    var p = e;
+                    for (var j = 0; j < 6 && p && p !== document.body; j++) {
+                        var cls2 = (typeof p.className === 'string') ? p.className : '';
+                        var rr = p.getBoundingClientRect();
+                        if (p.tagName === 'LABEL' || p.tagName === 'BUTTON'
+                            || p.getAttribute('role') === 'button'
+                            || /checkbox|check|verify|captcha/i.test(cls2)) {
+                            if (rr.width > 10 && rr.height > 10) return p;
+                        }
+                        p = p.parentElement;
+                    }
+                    return e;
+                }
+            }
+            return null;
+        """.replace("FIND_POPUP_MARKER", "(" + FIND_VERIFY_JS + ")"))
+        if target:
+            from selenium.webdriver.common.action_chains import ActionChains
+            driver.execute_script("arguments[0].scrollIntoView({block:'center'});", target)
+            time.sleep(0.5)
+            ActionChains(driver).move_to_element(target).pause(0.4).click().perform()
+            clicked = True
+            logger.info("已真实点击'点击验证'checkbox")
+            time.sleep(2)
+    except Exception as e:
+        logger.warning("定位 checkbox 失败: %s", e)
+
+    # 兜底：直接量出弹窗中心左侧偏移（checkbox 一般居左），用坐标点击
+    if not clicked:
+        try:
+            rect = driver.execute_script(
+                "var e=(" + FIND_VERIFY_JS + ");var r=e.getBoundingClientRect();"
+                "return [Math.round(r.x),Math.round(r.y),Math.round(r.width),Math.round(r.height)];")
+            if rect:
+                # checkbox 通常在弹窗水平中线偏左、垂直居中处
+                cx = rect[0] + rect[2] * 0.25
+                cy = rect[1] + rect[3] * 0.5
+                from selenium.webdriver.common.action_chains import ActionChains
+                ActionChains(driver).move_by_offset(0, 0).perform()
+                driver.execute_script(
+                    "return [document.documentElement.clientWidth, document.documentElement.clientHeight];")
+                from selenium.webdriver.common.action_chains import ActionChains as AC
+                body = driver.find_element(By.TAG_NAME, "body")
+                # 用 elementFromPoint 找该坐标处的元素并点击，避开坐标换算误差
+                hit = driver.execute_script(
+                    "var e=document.elementFromPoint(%d, %d);"
+                    "if(e){e.click();return (e.textContent||e.className||e.tagName);}"
+                    "return null;" % (int(cx), int(cy)))
+                if hit is None:
+                    # elementFromPoint 命中空隙时向中心回退
+                    driver.execute_script(
+                        "var e=(" + FIND_VERIFY_JS + ");if(e){e.click();}")
+                logger.info("已用 JS 坐标点击兜底，命中: %s", hit)
+                time.sleep(2)
+        except Exception as e:
+            logger.warning("兜底点击失败: %s", e)
+
+    # 等弹窗消失（可见性判定）；若 iframe 内则先回顶层再等
+    try:
+        WebDriverWait(driver, 10, poll_frequency=0.3).until(lambda d: not popup_visible(d))
+        logger.info("'点击验证'弹窗已关闭，验证通过")
+    except TimeoutException:
+        logger.warning("'点击验证'弹窗仍可见，验证可能未通过")
+    finally:
+        if switched_frame is not None:
+            driver.switch_to.default_content()
+
+
 def sign_in_account(user, pwd, debug=False, headless=False):
     timeout = 15
     driver = None
@@ -550,6 +702,14 @@ def sign_in_account(user, pwd, debug=False, headless=False):
                             select_daily_reward(driver, wait)
                         except Exception as e:
                             logger.warning(f"奖励选择流程出错（继续执行）: {e}")
+
+                        # --- 新版改动：选完奖励后可能弹出站内“人机验证/点击验证”弹窗 ---
+                        # 形态：同页弹窗（非腾讯 tcaptcha iframe），里面是一个 checkbox
+                        #「点击验证」，点击后勾选、弹窗自动关闭、签到请求放行。
+                        try:
+                            handle_click_verify_popup(driver, wait)
+                        except Exception as e:
+                            logger.warning(f"点击验证弹窗处理出错（继续执行）: {e}")
 
                         # --- 验证码：循环处理（腾讯验证常在通过后二次弹出） ---
                         logger.info("等待验证码加载（如果有）...")
