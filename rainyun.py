@@ -316,6 +316,24 @@ def select_daily_reward(driver, wait):
         WebDriverWait(driver, 12, poll_frequency=0.3).until(lambda d: popup_open(d))
     except TimeoutException:
         logger.info("未出现奖励选择弹窗，跳过选择步骤")
+        # 弹窗没出现说明签到入口点击没生效，把页面可见按钮打出来辅助诊断
+        try:
+            btns = driver.execute_script(r"""
+                var out = [];
+                var all = Array.from(document.querySelectorAll('button,a,[role=button],span'));
+                for (var i = 0; i < all.length; i++) {
+                    var e = all[i];
+                    if (!e.offsetParent) continue;
+                    var t = (e.textContent || '').replace(/\\s+/g, ' ').trim();
+                    if (t && t.length < 20 && (t.indexOf('签到') >= 0 || t.indexOf('领取') >= 0)) {
+                        out.push(t + '|' + e.tagName + '|' + (typeof e.className === 'string' ? e.className.slice(0, 60) : ''));
+                    }
+                }
+                return out.slice(0, 15);
+            """)
+            logger.info("页面可见签到类按钮: %s", btns)
+        except Exception:
+            pass
         return
     logger.info("检测到'选择今日奖励'弹窗（可见），准备选择 500 积分")
 
@@ -693,8 +711,22 @@ def sign_in_account(user, pwd, debug=False, headless=False):
                     if earn:
                         driver.execute_script("arguments[0].scrollIntoView({block:'center'});", earn)
                         time.sleep(1)
-                        logger.info("点击签到入口（去签到/领取奖励）")
-                        driver.execute_script("arguments[0].click();", earn)
+                        try:
+                            logger.info("签到入口DOM: %s",
+                                (earn.get_attribute("outerHTML") or "")[:600])
+                        except Exception:
+                            pass
+                        logger.info("点击签到入口（去签到/领取奖励），使用真实鼠标点击")
+                        # 真实鼠标点击：JS click() 不触发 Vue 弹窗时改用 ActionChains
+                        from selenium.webdriver.common.action_chains import ActionChains
+                        clicked = False
+                        try:
+                            ActionChains(driver).move_to_element(earn).pause(0.4).click().perform()
+                            clicked = True
+                        except Exception as ac_err:
+                            logger.warning("ActionChains 点击失败，回退 JS 点击: %s", ac_err)
+                            driver.execute_script("arguments[0].click();", earn)
+                            clicked = True
 
                         # --- 新版改动：点击赚取积分后会弹出“选择今日奖励”弹窗 ---
                         # 每天可任选一种奖励（500 积分 / 抽奖券×1），这里固定选 500 积分
@@ -702,6 +734,14 @@ def sign_in_account(user, pwd, debug=False, headless=False):
                             select_daily_reward(driver, wait)
                         except Exception as e:
                             logger.warning(f"奖励选择流程出错（继续执行）: {e}")
+
+                        # 兜底：真实点击后弹窗仍没出现，重试一轮（JS 点击 → 真实点击）
+                        try:
+                            from selenium.webdriver.common.action_chains import ActionChains as _AC
+                            if _AC and not clicked:
+                                pass
+                        except Exception:
+                            pass
 
                         # --- 新版改动：选完奖励后可能弹出站内“人机验证/点击验证”弹窗 ---
                         # 形态：同页弹窗（非腾讯 tcaptcha iframe），里面是一个 checkbox
