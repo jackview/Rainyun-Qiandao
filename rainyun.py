@@ -288,71 +288,63 @@ def compute_similarity(img1_path, img2_path):
 
 def select_daily_reward(driver, wait):
     """新版每日签到弹窗：在“选择今日奖励”中点选 500 积分（每天可任选一种奖励）"""
+    # 用 JS textContent 检测弹窗标题，兼容 Vuetify 把文字拆到多个子节点的情况
     try:
-        WebDriverWait(driver, 10, poll_frequency=0.25).until(
-            EC.visibility_of_element_located((By.XPATH,
-                "//*[contains(text(),'选择今日奖励')]"))
+        WebDriverWait(driver, 12, poll_frequency=0.25).until(
+            lambda d: d.execute_script(
+                "return Array.from(document.querySelectorAll('*'))"
+                ".some(function(el){return el.children.length===0 && "
+                "(el.textContent||'').indexOf('选择今日奖励')>=0;})")
         )
-        logger.info("检测到“选择今日奖励”弹窗，准备选择 500 积分")
     except TimeoutException:
         logger.info("未出现奖励选择弹窗，跳过选择步骤")
         return
+    logger.info("检测到'选择今日奖励'弹窗，准备选择 500 积分")
 
-    # 依次尝试多种定位方式，全部失败再用 JS 兜底
-    candidates = [
-        # 卡片容器（Vuetify 卡片内含“500 积分”文案）
-        "//div[contains(@class,'v-card')][.//*[contains(text(),'500') and contains(text(),'积分')]]",
-        # 包含“500 积分”文字的最内层 div
-        "//div[contains(text(),'500') and contains(text(),'积分')]",
-    ]
-    target = None
-    for xp in candidates:
-        try:
-            target = wait.until(EC.element_to_be_clickable((By.XPATH, xp)))
-            break
-        except TimeoutException:
-            continue
-
-    if target is None:
-        # JS 兜底：找到含“500 积分”的元素，向上找最近的卡片/按钮容器点击
-        logger.info("常规定位失败，尝试 JS 兜底查找 500 积分选项")
-        target = driver.execute_script(r"""
-            const nodes = document.evaluate(
-                "//*[contains(text(),'500') and contains(text(),'积分')]",
-                document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
-            for (let i = 0; i < nodes.snapshotLength; i++) {
-                const el = nodes.snapshotItem(i);
-                const card = el.closest('button, a, [role="button"], .v-card, .cursor-pointer, .clickable')
-                           || el.parentElement;
-                if (card) return card;
+    clicked = driver.execute_script(r"""
+        var all = Array.from(document.querySelectorAll('*'));
+        var best = null;
+        for (var i = 0; i < all.length; i++) {
+            var el = all[i];
+            var t = (el.textContent || '').trim();
+            if (t.indexOf('500') >= 0 && t.indexOf('积分') >= 0 && t.indexOf('抽奖') < 0) {
+                if (!best || t.length < best.t.length) { best = {el: el, t: t}; }
             }
-            return null;
-        """)
-
-    if target is None:
-        logger.error("未能找到“500 积分”选项，签到可能未完成")
-        return
-
-    try:
-        driver.execute_script("arguments[0].scrollIntoView({block:'center'});", target)
-        time.sleep(0.5)
-        driver.execute_script("arguments[0].click();", target)
-        logger.info("已选择“500 积分”作为今日奖励")
+        }
+        if (!best) { return false; }
+        // 从最内层文字元素向上找一个不含“抽奖”的可点击容器；找不到就直接点文字元素（事件冒泡）
+        var card = best.el;
+        while (card && card !== document.body) {
+            var ct = card.textContent || '';
+            var cls = (typeof card.className === 'string') ? card.className : '';
+            var clickable = /card|option|item|btn|button|choose|reward/i.test(cls)
+                         || card.tagName === 'BUTTON' || card.tagName === 'A'
+                         || card.getAttribute('role') === 'button';
+            if (clickable && ct.indexOf('抽奖') < 0) { break; }
+            card = card.parentElement;
+        }
+        if (!card || card === document.body) { card = best.el; }
+        card.scrollIntoView({block: 'center'});
+        card.click();
+        return true;
+    """)
+    if clicked:
+        logger.info("已选择 500 积分作为今日奖励")
         time.sleep(2)
-
-        # 若弹窗仍未关闭（例如需要确认），尝试按 Esc 关闭，不阻塞后续验证码流程
         try:
-            dialogs = driver.find_elements(By.XPATH,
-                "//*[contains(text(),'选择今日奖励')]")
-            if any(d.is_displayed() for d in dialogs):
+            still = driver.execute_script(
+                "return Array.from(document.querySelectorAll('*'))"
+                ".some(function(el){return el.children.length===0 && "
+                "(el.textContent||'').indexOf('选择今日奖励')>=0;})")
+            if still:
                 from selenium.webdriver.common.keys import Keys
                 driver.switch_to.active_element.send_keys(Keys.ESCAPE)
                 time.sleep(1)
                 logger.info("弹窗仍显示，已尝试 Esc 关闭")
         except Exception:
             pass
-    except Exception as e:
-        logger.error(f"选择 500 积分奖励时出错: {e}")
+    else:
+        logger.error("未能找到 500 积分选项，签到可能未完成")
 
 
 def sign_in_account(user, pwd, debug=False, headless=False):
@@ -443,23 +435,50 @@ def sign_in_account(user, pwd, debug=False, headless=False):
                     except Exception:
                         pass
 
-                    strategies = [
-                        (By.XPATH, '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[2]/div/div/div/div[1]/div/div[1]/div/div[1]/div/span[2]/a'),
-                        (By.XPATH, '//a[contains(@href, "earn") and contains(text(), "赚取")]'),
-                        (By.CSS_SELECTOR, 'a[href*="earn"]')
-                    ]
-                    
-                    earn = None
-                    for by, selector in strategies:
+                    # --- 新版签到入口：优先用 JS 按文字"去签到"定位可点击祖先 ---
+                    # 只有点“去签到”/“领取奖励”才会弹出奖励选择弹窗；点“赚取积分”导航不会
+                    earn = driver.execute_script(r"""
+                        var all = Array.from(document.querySelectorAll('*'));
+                        function findBtn(words) {
+                            for (var i = 0; i < all.length; i++) {
+                                var el = all[i];
+                                if (el.children.length !== 0) { continue; }
+                                var t = (el.textContent || '').trim();
+                                var hit = false;
+                                for (var k = 0; k < words.length; k++) {
+                                    if (t.indexOf(words[k]) >= 0) { hit = true; break; }
+                                }
+                                if (!hit) { continue; }
+                                var p = el;
+                                while (p && p !== document.body) {
+                                    var tag = p.tagName;
+                                    var cls = (typeof p.className === 'string') ? p.className : '';
+                                    if (tag === 'BUTTON' || tag === 'A'
+                                        || /btn|button|去签到|领取/.test(cls)
+                                        || p.getAttribute('role') === 'button') {
+                                        return p;
+                                    }
+                                    p = p.parentElement;
+                                }
+                                return el;
+                            }
+                            return null;
+                        }
+                        return findBtn(['去签到', '领取奖励']);
+                    """)
+                    if earn is None:
+                        # 兜底：按“每日签到”行同级的 earn 链接
                         try:
-                            earn = wait.until(EC.element_to_be_clickable((by, selector)))
-                            break
-                        except: continue
+                            cands = driver.find_elements(By.XPATH,
+                                "//span[contains(text(),'每日签到')]/following::a[contains(@href,'/account/reward/earn')][1]")
+                            earn = next((c for c in cands if c.is_displayed()), None)
+                        except Exception:
+                            earn = None
                     
                     if earn:
-                        driver.execute_script("arguments[0].scrollIntoView(true);", earn)
+                        driver.execute_script("arguments[0].scrollIntoView({block:'center'});", earn)
                         time.sleep(1)
-                        logger.info("点击赚取积分")
+                        logger.info("点击签到入口（去签到/领取奖励）")
                         driver.execute_script("arguments[0].click();", earn)
 
                         # --- 新版改动：点击赚取积分后会弹出“选择今日奖励”弹窗 ---
