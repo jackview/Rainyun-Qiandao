@@ -286,6 +286,75 @@ def compute_similarity(img1_path, img2_path):
         return 0.0, 0
 
 
+def select_daily_reward(driver, wait):
+    """新版每日签到弹窗：在“选择今日奖励”中点选 500 积分（每天可任选一种奖励）"""
+    try:
+        WebDriverWait(driver, 10, poll_frequency=0.25).until(
+            EC.visibility_of_element_located((By.XPATH,
+                "//*[contains(text(),'选择今日奖励')]"))
+        )
+        logger.info("检测到“选择今日奖励”弹窗，准备选择 500 积分")
+    except TimeoutException:
+        logger.info("未出现奖励选择弹窗，跳过选择步骤")
+        return
+
+    # 依次尝试多种定位方式，全部失败再用 JS 兜底
+    candidates = [
+        # 卡片容器（Vuetify 卡片内含“500 积分”文案）
+        "//div[contains(@class,'v-card')][.//*[contains(text(),'500') and contains(text(),'积分')]]",
+        # 包含“500 积分”文字的最内层 div
+        "//div[contains(text(),'500') and contains(text(),'积分')]",
+    ]
+    target = None
+    for xp in candidates:
+        try:
+            target = wait.until(EC.element_to_be_clickable((By.XPATH, xp)))
+            break
+        except TimeoutException:
+            continue
+
+    if target is None:
+        # JS 兜底：找到含“500 积分”的元素，向上找最近的卡片/按钮容器点击
+        logger.info("常规定位失败，尝试 JS 兜底查找 500 积分选项")
+        target = driver.execute_script(r"""
+            const nodes = document.evaluate(
+                "//*[contains(text(),'500') and contains(text(),'积分')]",
+                document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+            for (let i = 0; i < nodes.snapshotLength; i++) {
+                const el = nodes.snapshotItem(i);
+                const card = el.closest('button, a, [role="button"], .v-card, .cursor-pointer, .clickable')
+                           || el.parentElement;
+                if (card) return card;
+            }
+            return null;
+        """)
+
+    if target is None:
+        logger.error("未能找到“500 积分”选项，签到可能未完成")
+        return
+
+    try:
+        driver.execute_script("arguments[0].scrollIntoView({block:'center'});", target)
+        time.sleep(0.5)
+        driver.execute_script("arguments[0].click();", target)
+        logger.info("已选择“500 积分”作为今日奖励")
+        time.sleep(2)
+
+        # 若弹窗仍未关闭（例如需要确认），尝试按 Esc 关闭，不阻塞后续验证码流程
+        try:
+            dialogs = driver.find_elements(By.XPATH,
+                "//*[contains(text(),'选择今日奖励')]")
+            if any(d.is_displayed() for d in dialogs):
+                from selenium.webdriver.common.keys import Keys
+                driver.switch_to.active_element.send_keys(Keys.ESCAPE)
+                time.sleep(1)
+                logger.info("弹窗仍显示，已尝试 Esc 关闭")
+        except Exception:
+            pass
+    except Exception as e:
+        logger.error(f"选择 500 积分奖励时出错: {e}")
+
+
 def sign_in_account(user, pwd, debug=False, headless=False):
     timeout = 15
     driver = None
@@ -392,7 +461,14 @@ def sign_in_account(user, pwd, debug=False, headless=False):
                         time.sleep(1)
                         logger.info("点击赚取积分")
                         driver.execute_script("arguments[0].click();", earn)
-                        
+
+                        # --- 新版改动：点击赚取积分后会弹出“选择今日奖励”弹窗 ---
+                        # 每天可任选一种奖励（500 积分 / 抽奖券×1），这里固定选 500 积分
+                        try:
+                            select_daily_reward(driver, wait)
+                        except Exception as e:
+                            logger.warning(f"奖励选择流程出错（继续执行）: {e}")
+
                         # --- 核心修复：点击后等待，确保验证码 iframe 有时间加载 ---
                         logger.info("等待验证码加载（如果有）...")
                         
