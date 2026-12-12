@@ -111,7 +111,7 @@ def get_height_from_style(style):
     return re.search(r'height:\s*([\d.]+)px', style).group(1)
 
 # --- 修复3：process_captcha 需要使用全局变量 ---
-def process_captcha():
+def process_captcha(retry=0):
     # 声明使用全局变量，防止报错
     global ocr, det, wait, driver
     
@@ -172,14 +172,15 @@ def process_captcha():
         # 确保在 iframe 内能找到 reload 元素，或者逻辑要切出去
         # 原逻辑未切换 frame，直接找 reload，这可能导致找不到元素报错
         # 简单修复：包裹在 try-except 中
-        try:
-             reload = driver.find_element(By.XPATH, '//*[@id="reload"]')
-             time.sleep(2)
-             reload.click()
-             time.sleep(5)
-             process_captcha()
-        except:
-             pass
+        if retry < 2:
+            try:
+                 reload = driver.find_element(By.XPATH, '//*[@id="reload"]')
+                 time.sleep(2)
+                 reload.click()
+                 time.sleep(5)
+                 process_captcha(retry + 1)
+            except:
+                 pass
 
     except TimeoutException:
         logger.error("获取验证码图片失败")
@@ -287,70 +288,126 @@ def compute_similarity(img1_path, img2_path):
 
 
 def select_daily_reward(driver, wait):
-    """新版每日签到弹窗：在"选择今日奖励"中点选 500 积分（每天可任选一种奖励）"""
-    def popup_visible(d):
-        # 用 JS textContent 检测弹窗标题，兼容 Vuetify 把文字拆到多个子节点
-        return d.execute_script(
-            "return Array.from(document.querySelectorAll('*'))"
-            ".some(function(el){return el.children.length===0 && "
-            "(el.textContent||'').indexOf('选择今日奖励')>=0;})")
+    """新版每日签到弹窗：在"选择今日奖励"中点选 500 积分（每天可任选一种奖励）
+
+    关键：Vuetify 关闭弹窗后 DOM 节点仍留在页面里，必须用可见性判断，
+    不能只用 textContent，否则会误判"弹窗仍在"而重复点击（选中又被取消）。
+    """
+    # 判定"可见的"奖励弹窗容器（有实际尺寸且 offsetParent 非 null）
+    FIND_POPUP_JS = r"""
+        var all = Array.from(document.querySelectorAll('*'));
+        for (var i = 0; i < all.length; i++) {
+            var el = all[i];
+            var t = (el.textContent || '').replace(/\s+/g, '');
+            if (t.indexOf('选择今日奖励') < 0) continue;
+            var r = el.getBoundingClientRect();
+            if (r.width > 120 && r.height > 120 && el.offsetParent !== null) return el;
+        }
+        return null;
+    """
+
+    def popup_open(d):
+        try:
+            return d.execute_script("return (" + FIND_POPUP_JS + ") !== null;")
+        except Exception:
+            return False
 
     try:
-        WebDriverWait(driver, 12, poll_frequency=0.25).until(popup_visible)
+        WebDriverWait(driver, 12, poll_frequency=0.3).until(lambda d: popup_open(d))
     except TimeoutException:
         logger.info("未出现奖励选择弹窗，跳过选择步骤")
         return
-    logger.info("检测到'选择今日奖励'弹窗，准备选择 500 积分")
+    logger.info("检测到'选择今日奖励'弹窗（可见），准备选择 500 积分")
 
-    # 用 JS 定位"500 积分"文字节点并打标记，再由 Selenium 真实点击
+    # 把弹窗真实 DOM 打进日志，便于下次诊断
+    try:
+        dom = driver.execute_script("var e=(" + FIND_POPUP_JS + ");return e?e.outerHTML.slice(0,5000):'NULL';")
+        logger.info("奖励弹窗DOM: %s", dom)
+    except Exception:
+        pass
+
+    # 用 JS 找"500 积分"文字，向上定位真正可点击的卡片祖先并打标记
     marked = driver.execute_script(r"""
         var all = Array.from(document.querySelectorAll('*'));
-        var best = null;
+        var leaf = null;
         for (var i = 0; i < all.length; i++) {
             var el = all[i];
-            var t = (el.textContent || '').trim();
+            if (el.children.length !== 0) continue;
+            var t = (el.textContent || '').replace(/\s+/g, ' ').trim();
             if (t.indexOf('500') >= 0 && t.indexOf('积分') >= 0 && t.indexOf('抽奖') < 0) {
-                if (!best || t.length < best.t.length) { best = {el: el, t: t}; }
+                leaf = el; break;
             }
         }
-        if (!best) { return false; }
-        best.el.setAttribute('data-rainyun-reward', '500');
+        if (!leaf) return false;
+        var p = leaf, target = leaf;
+        for (var j = 0; j < 8 && p && p !== document.body; j++) {
+            var r = p.getBoundingClientRect();
+            var cls = (typeof p.className === 'string') ? p.className : '';
+            var role = p.getAttribute('role') || '';
+            var tab = p.getAttribute('tabindex');
+            if (r.width > 80 && r.height > 40 &&
+                (role === 'button' || tab !== null || /card|option|reward|select|choice|item/i.test(cls))) {
+                target = p; break;
+            }
+            p = p.parentElement;
+        }
+        target.setAttribute('data-ry-pick', '1');
         return true;
     """)
     if not marked:
-        logger.error("未能找到 500 积分选项，签到可能未完成")
+        logger.error("未能定位 500 积分卡片，签到可能未完成")
         return
 
-    # 关键修复：必须用 Selenium 真实鼠标点击（isTrusted=true 事件）。
-    # Vuetify 卡片不响应 JS .click()；且旧版点完按 Esc 会直接取消签到。
     from selenium.webdriver.common.action_chains import ActionChains
-    selectors = ["[data-rainyun-reward='500']"]
-    # 备选：把标记上移一级到卡片容器，覆盖"点击处理器绑在卡片上"的情况
-    driver.execute_script(r"""
-        var el = document.querySelector("[data-rainyun-reward='500']");
-        if (el && el.parentElement) { el.parentElement.setAttribute('data-rainyun-card', '500'); }
-    """)
-    selectors.append("[data-rainyun-card='500']")
+    try:
+        target = WebDriverWait(driver, 5).until(
+            lambda d: d.find_element(By.CSS_SELECTOR, "[data-ry-pick='1']"))
+        driver.execute_script("arguments[0].scrollIntoView({block:'center'});", target)
+        time.sleep(0.6)
+        rect = driver.execute_script(
+            "var e=document.querySelector(\"[data-ry-pick='1']\");var r=e.getBoundingClientRect();"
+            "return [Math.round(r.x),Math.round(r.y),Math.round(r.width),Math.round(r.height)];")
+        logger.info("500积分卡片矩形: %s", rect)
+        ActionChains(driver).move_to_element(target).pause(0.4).click().perform()
+        logger.info("已真实点击 500 积分卡片")
+        time.sleep(1.5)
+    except Exception as e:
+        logger.warning("点击 500 积分卡片失败: %s", e)
 
-    for sel in selectors:
-        try:
-            target = WebDriverWait(driver, 5).until(
-                lambda d: d.find_element(By.CSS_SELECTOR, sel))
-            driver.execute_script("arguments[0].scrollIntoView({block:'center'});", target)
-            time.sleep(0.5)
-            ActionChains(driver).move_to_element(target).pause(0.3).click().perform()
-            logger.info(f"已真实点击 500 积分选项: {sel}")
-            time.sleep(2.5)
-            if not popup_visible(driver):
-                logger.info("500 积分已选中，弹窗关闭，签到成功")
-                return
-            logger.info("弹窗仍在，尝试下一个点击目标")
-        except Exception as e:
-            logger.warning(f"点击目标 {sel} 失败: {e}")
+    # 若弹窗仍在，尝试点击确认/领取按钮（部分版本点卡片后需二次确认）
+    try:
+        confirm_text = driver.execute_script(r"""
+            var words = ['确定','确认','领取','提交','马上领取','立即领取'];
+            var all = Array.from(document.querySelectorAll('button,[role=button],a'));
+            for (var i = 0; i < all.length; i++) {
+                var e = all[i];
+                if (!e.offsetParent) continue;
+                var r = e.getBoundingClientRect();
+                if (r.width < 30 || r.height < 20) continue;
+                var t = (e.textContent || '').replace(/\s+/g, '').trim();
+                for (var k = 0; k < words.length; k++) {
+                    if (t.indexOf(words[k]) >= 0) { e.setAttribute('data-ry-confirm','1'); return t; }
+                }
+            }
+            return null;
+        """)
+        if confirm_text:
+            try:
+                btn = driver.find_element(By.CSS_SELECTOR, "[data-ry-confirm='1']")
+                ActionChains(driver).move_to_element(btn).pause(0.3).click().perform()
+                logger.info("已点击确认按钮: %s", confirm_text)
+                time.sleep(1.5)
+            except Exception as e:
+                logger.warning("点击确认按钮失败: %s", e)
+    except Exception:
+        pass
 
-    # 不再按 Esc（Esc 会取消选择）。弹窗仍在只告警，交由后续流程继续。
-    if popup_visible(driver):
-        logger.warning("点击后弹窗仍显示，500 积分选择可能未生效，请检查积分余额")
+    # 用可见性等待弹窗关闭（不再用 textContent 误判）
+    try:
+        WebDriverWait(driver, 8, poll_frequency=0.3).until(lambda d: not popup_open(d))
+        logger.info("弹窗已关闭，500 积分选择完成")
+    except TimeoutException:
+        logger.warning("弹窗仍可见，签到可能未完成（DOM 已在上方日志打印）")
 
 
 def sign_in_account(user, pwd, debug=False, headless=False):
@@ -494,25 +551,32 @@ def sign_in_account(user, pwd, debug=False, headless=False):
                         except Exception as e:
                             logger.warning(f"奖励选择流程出错（继续执行）: {e}")
 
-                        # --- 核心修复：点击后等待，确保验证码 iframe 有时间加载 ---
+                        # --- 验证码：循环处理（腾讯验证常在通过后二次弹出） ---
                         logger.info("等待验证码加载（如果有）...")
-                        
-                        try:
-                            WebDriverWait(driver, 15, poll_frequency=0.25).until(
-                                EC.visibility_of_element_located((By.ID, "tcaptcha_iframe_dy"))
-                            )
-                            wait.until(EC.frame_to_be_available_and_switch_to_it((By.ID, "tcaptcha_iframe_dy")))
-                            logger.info("处理验证码")
-                            process_captcha()
-                            driver.switch_to.default_content()
-                        except TimeoutException:
-                            logger.info("未触发验证码，继续")
-                            driver.switch_to.default_content()
-                        except Exception as e:
-                            logger.error(f"验证码处理过程出错: {e}")
-                            driver.switch_to.default_content()
+                        for cap_round in range(1, 4):
+                            try:
+                                WebDriverWait(driver, 12, poll_frequency=0.3).until(
+                                    EC.visibility_of_element_located((By.ID, "tcaptcha_iframe_dy"))
+                                )
+                            except TimeoutException:
+                                logger.info("未再弹出验证码，验证码环节结束" if cap_round > 1 else "未触发验证码，继续")
+                                driver.switch_to.default_content()
+                                break
+                            logger.info(f"第 {cap_round} 轮人机验证，处理中...")
+                            try:
+                                wait.until(EC.frame_to_be_available_and_switch_to_it((By.ID, "tcaptcha_iframe_dy")))
+                                process_captcha()
+                            except Exception as e:
+                                logger.error(f"第 {cap_round} 轮验证码处理出错: {e}")
+                            finally:
+                                driver.switch_to.default_content()
+                            time.sleep(3)
+                        else:
+                            logger.warning("验证码处理已达 3 轮上限，签到可能未完成")
                         
                         logger.info("赚取积分操作完成")
+                        # 给异步签到请求留时间，再读积分
+                        time.sleep(3)
                         break
                     else:
                         driver.refresh()
@@ -524,10 +588,12 @@ def sign_in_account(user, pwd, debug=False, headless=False):
             driver.implicitly_wait(5)
             # 简单的积分获取（不对比，保持原逻辑）
             try:
-                points_raw = driver.find_element(By.XPATH, '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[1]/div[1]/div/p/div/h3').get_attribute("textContent")
-                current_points = int(''.join(re.findall(r'\d+', points_raw)))
+                points_el = driver.find_element(By.XPATH, '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[1]/div[1]/div/p/div/h3')
+                points_raw = points_el.get_attribute("textContent")
+                current_points = int(''.join(re.findall(r'\d+', points_raw or '')))
                 logger.info(f"当前剩余积分: {current_points} | 约为 {current_points / 2000:.2f} 元")
-            except:
+            except Exception as _pe:
+                logger.warning(f"读取积分失败: {_pe}")
                 current_points = 0
                 
             logger.info("任务执行成功！")
