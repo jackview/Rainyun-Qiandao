@@ -434,156 +434,156 @@ def select_daily_reward(driver, wait):
 
 
 def handle_click_verify_popup(driver, wait):
-    """新版站内“人机验证”弹窗：弹窗标题“人机验证”，内容是一个
-    checkbox + 文案“点击验证”。点击 checkbox 后勾选、弹窗自动关闭。
+    """处理雨云新版站内人机验证弹窗。
 
-    该弹窗可能出现在顶层文档，也可能包在 iframe 里（如 tcaptcha_iframe_dy
-    之外的普通 iframe）；两层都尝试。判定“弹窗可见”用 JS 量尺寸，避免
-    Vuetify 关闭后残留 DOM 导致误判。
-    """
-    FIND_VERIFY_JS = r"""
-        var all = Array.from(document.querySelectorAll('*'));
-        for (var i = 0; i < all.length; i++) {
-            var el = all[i];
-            var t = (el.textContent || '').replace(/\\s+/g, '');
-            if (t.indexOf('点击验证') < 0) continue;
-            var r = el.getBoundingClientRect();
-            if (r.width > 150 && r.height > 60 && r.bottom > 0 && r.right > 0
-                && r.top < window.innerHeight && r.left < window.innerWidth) return el;
-        }
-        return null;
-    """
+    实测 DOM（2026-12，jackview 账号现场抓取）：
+      <div class="modal show"><div class="modal-dialog cap-captcha-dialog">
+        <div class="modal-content">
+          <h5 class="modal-title">人机验证</h5>
+          <cap-widget data-cap-api-endpoint="https://cap.rainyun.cn/d70bd4ba88/"
+                      data-cap-lang="zh-cn" data-cap-i18n-initial-state="点击验证">
+            # shadowRoot（关键：普通 querySelectorAll 搜不到这里）：
+            <div class="captcha" role="group" aria-label="Cap 验证">
+              <div class="captcha-trigger" part="trigger" role="button" tabindex="0"
+                   aria-label="点击以确认你是真人" aria-live="polite">
+                <div class="checkbox" part="checkbox">...</div>
+                <p part="label" class="label-wrapper"><span class="label active">点击验证</span></p>
+              </div>
+            </div>
+          </cap-widget>
+        </div>
+      </div></div>
 
-    def popup_visible(d):
+    根因：验证按钮在 Web Component 的 Shadow DOM 里，document 层搜"点击验证"
+    永远为空，所以旧版一直报"未出现人机弹窗"。必须用 Selenium 的 shadow_root
+    或 JS 穿透 shadowRoot 拿到元素/坐标。
+
+    另一个关键点：cap 有 interaction checks（isTrusted 校验），JS dispatchEvent
+    的事件 isTrusted=false 会被拦（实测报 [invalid_solution] Blocked by
+    interaction checks）。必须用 ActionChains 发真实指针事件。
+    """
+    def find_widget(d):
         try:
-            return d.execute_script("return (" + FIND_VERIFY_JS + ") !== null;")
+            for w in d.find_elements(By.CSS_SELECTOR, "cap-widget"):
+                try:
+                    sz = w.size or {}
+                    if w.is_displayed() and sz.get("width", 0) > 50:
+                        return w
+                except Exception:
+                    continue
         except Exception:
-            return False
+            pass
+        return None
 
-    # 1) 先在当前文档找；2) 找不到再翻所有 iframe；3) 仍找不到则视为未触发
-    switched_frame = None
-    if not popup_visible(driver):
-        for fr in driver.find_elements(By.TAG_NAME, "iframe"):
-            try:
-                driver.switch_to.frame(fr)
-                if popup_visible(driver):
-                    switched_frame = fr
-                    logger.info("人机验证弹窗位于 iframe 内，已切入")
-                    break
-                driver.switch_to.default_content()
-            except Exception:
-                driver.switch_to.default_content()
+    # 点完 500 积分后 cap-widget 异步加载，轮询等它出现（最多 10 秒）
+    widget = None
+    for _ in range(40):
+        widget = find_widget(driver)
+        if widget is not None:
+            break
+        time.sleep(0.25)
 
-    if not popup_visible(driver):
-        if switched_frame is not None:
-            driver.switch_to.default_content()
-        logger.info("未出现'点击验证'人机弹窗，跳过")
-        return
+    if widget is None:
+        # 兜底：再看是否有标题“人机验证”的可见弹窗（防止 DOM 结构再变）
+        try:
+            titles = driver.execute_script(r"""
+                var out = [];
+                var ts = Array.from(document.querySelectorAll('.modal-title,h5'));
+                for (var i = 0; i < ts.length; i++) {
+                    var e = ts[i];
+                    var t = (e.textContent || '').replace(/\\s+/g, '');
+                    var r = e.getBoundingClientRect();
+                    if (t.indexOf('人机验证') >= 0 && r.width > 0 && r.height > 0) out.push(e);
+                }
+                return out.length;
+            """)
+            if not titles:
+                logger.info("未出现'点击验证'人机弹窗（无 cap-widget / 人机验证标题），跳过")
+                return
+        except Exception:
+            logger.info("未出现'点击验证'人机弹窗，跳过")
+            return
 
-    logger.info("检测到站内'人机验证/点击验证'弹窗，准备点击 checkbox")
-
-    # 把弹窗 DOM 打进日志便于诊断
+    logger.info("检测到人机验证弹窗（cap-widget），准备点击验证")
     try:
-        dom = driver.execute_script(
-            "var e=(" + FIND_VERIFY_JS + ");return e?e.outerHTML.slice(0,4000):'NULL';")
-        logger.info("人机验证弹窗DOM: %s", dom)
+        logger.info("cap-widget DOM: %s", (widget.get_attribute("outerHTML") or "")[:800])
     except Exception:
         pass
 
-    # 定位 checkbox：优先 label/文字“点击验证”的可点击祖先，其次可见的
-    # checkbox 型 input，兜底点弹窗中心
-    clicked = False
-    try:
-        target = driver.execute_script(r"""
-            var popup = FIND_POPUP_MARKER;
-            if (!popup) return null;
-            var scope = [popup];
-            for (var i = 0; i < popup.querySelectorAll('*').length; i++) {}
-            var els = [popup].concat(Array.from(popup.querySelectorAll('*')));
-            // 1. checkbox 型 input
-            for (var i = 0; i < els.length; i++) {
-                var e = els[i];
-                var tag = e.tagName;
-                var cls = (typeof e.className === 'string') ? e.className : '';
-                var typ = (e.getAttribute('type') || '').toLowerCase();
-                if ((tag === 'INPUT' && (typ === 'checkbox' || cls.indexOf('checkbox') >= 0))
-                    || /checkbox/i.test(cls)) {
-                    var r = e.getBoundingClientRect();
-                    if (r.width > 5 && r.height > 5) return e;
-                }
-            }
-            // 2. “点击验证”文字的可点击祖先
-            for (var i = 0; i < els.length; i++) {
-                var e = els[i];
-                if (e.children.length !== 0) continue;
-                var t = (e.textContent || '').replace(/\\s+/g, '');
-                if (t.indexOf('点击验证') >= 0) {
-                    var p = e;
-                    for (var j = 0; j < 6 && p && p !== document.body; j++) {
-                        var cls2 = (typeof p.className === 'string') ? p.className : '';
-                        var rr = p.getBoundingClientRect();
-                        if (p.tagName === 'LABEL' || p.tagName === 'BUTTON'
-                            || p.getAttribute('role') === 'button'
-                            || /checkbox|check|verify|captcha/i.test(cls2)) {
-                            if (rr.width > 10 && rr.height > 10) return p;
-                        }
-                        p = p.parentElement;
-                    }
-                    return e;
-                }
-            }
-            return null;
-        """.replace("FIND_POPUP_MARKER", "(" + FIND_VERIFY_JS + ")"))
-        if target:
-            from selenium.webdriver.common.action_chains import ActionChains
-            driver.execute_script("arguments[0].scrollIntoView({block:'center'});", target)
-            time.sleep(0.5)
-            ActionChains(driver).move_to_element(target).pause(0.4).click().perform()
-            clicked = True
-            logger.info("已真实点击'点击验证'checkbox")
-            time.sleep(2)
-    except Exception as e:
-        logger.warning("定位 checkbox 失败: %s", e)
+    from selenium.webdriver.common.action_chains import ActionChains
 
-    # 兜底：直接量出弹窗中心左侧偏移（checkbox 一般居左），用坐标点击
+    clicked = False
+    # 方式1：Selenium 4 原生 shadow_root 定位 trigger，真实鼠标点击（isTrusted=true）
+    try:
+        driver.execute_script("arguments[0].scrollIntoView({block:'center'});", widget)
+        time.sleep(0.3)
+        sr = widget.shadow_root
+        trigger = sr.find_element(By.CSS_SELECTOR, ".captcha-trigger")
+        if trigger is not None:
+            ActionChains(driver).move_to_element(trigger).pause(0.4).click().perform()
+            clicked = True
+            logger.info("已通过 shadow_root 真实点击'点击验证'trigger")
+    except Exception as e:
+        logger.warning("shadow_root 点击失败: %s", e)
+
+    # 方式2：JS 穿透 shadowRoot 拿到坐标，按坐标真实鼠标点击
     if not clicked:
         try:
-            rect = driver.execute_script(
-                "var e=(" + FIND_VERIFY_JS + ");var r=e.getBoundingClientRect();"
-                "return [Math.round(r.x),Math.round(r.y),Math.round(r.width),Math.round(r.height)];")
-            if rect:
-                # checkbox 通常在弹窗水平中线偏左、垂直居中处
-                cx = rect[0] + rect[2] * 0.25
-                cy = rect[1] + rect[3] * 0.5
-                from selenium.webdriver.common.action_chains import ActionChains
-                ActionChains(driver).move_by_offset(0, 0).perform()
-                driver.execute_script(
-                    "return [document.documentElement.clientWidth, document.documentElement.clientHeight];")
-                from selenium.webdriver.common.action_chains import ActionChains as AC
-                body = driver.find_element(By.TAG_NAME, "body")
-                # 用 elementFromPoint 找该坐标处的元素并点击，避开坐标换算误差
-                hit = driver.execute_script(
-                    "var e=document.elementFromPoint(%d, %d);"
-                    "if(e){e.click();return (e.textContent||e.className||e.tagName);}"
-                    "return null;" % (int(cx), int(cy)))
-                if hit is None:
-                    # elementFromPoint 命中空隙时向中心回退
-                    driver.execute_script(
-                        "var e=(" + FIND_VERIFY_JS + ");if(e){e.click();}")
-                logger.info("已用 JS 坐标点击兜底，命中: %s", hit)
-                time.sleep(2)
+            driver.execute_script("arguments[0].scrollIntoView({block:'center'});", widget)
+            time.sleep(0.3)
+            box = driver.execute_script(r"""
+                var w = document.querySelector('cap-widget');
+                if (!w) return null;
+                var t = (w.shadowRoot && w.shadowRoot.querySelector('.captcha-trigger')) || w;
+                var r = t.getBoundingClientRect();
+                return [Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2)];
+            """)
+            if box:
+                cx, cy = int(box[0]), int(box[1])
+                # move_by_offset 是相对当前指针，先用 body 归零再移动到绝对坐标
+                ActionChains(driver).move_to_element(driver.find_element(By.TAG_NAME, "body")).perform()
+                ActionChains(driver).move_by_offset(cx, cy).pause(0.4).click().perform()
+                clicked = True
+                logger.info("已按 shadowRoot 坐标真实点击'点击验证'(%d,%d)", cx, cy)
         except Exception as e:
-            logger.warning("兜底点击失败: %s", e)
+            logger.warning("shadowRoot 坐标点击失败: %s", e)
 
-    # 等弹窗消失（可见性判定）；若 iframe 内则先回顶层再等
-    try:
-        WebDriverWait(driver, 10, poll_frequency=0.3).until(lambda d: not popup_visible(d))
-        logger.info("'点击验证'弹窗已关闭，验证通过")
-    except TimeoutException:
-        logger.warning("'点击验证'弹窗仍可见，验证可能未通过")
-    finally:
-        if switched_frame is not None:
-            driver.switch_to.default_content()
+    if not clicked:
+        logger.warning("未能点击验证框，签到可能被拦截")
+        return
+
+    # 等待验证通过：data-state=done / cap-token 有值 / widget 消失或不可见
+    for _ in range(80):
+        try:
+            ws = driver.find_elements(By.CSS_SELECTOR, "cap-widget")
+            if not ws:
+                logger.info("cap-widget 已消失，验证通过")
+                time.sleep(1)
+                return
+            w = ws[0]
+            st = (w.get_attribute("data-state") or "").lower()
+            if st == "done":
+                logger.info("cap-widget data-state=done，验证通过")
+                time.sleep(1)
+                return
+            token = driver.execute_script(r"""
+                var w = document.querySelector('cap-widget');
+                if (!w) return '';
+                var inp = (w.shadowRoot && w.shadowRoot.querySelector('input'))
+                          || w.querySelector('input[name=cap-token]');
+                return inp ? (inp.value || '') : '';
+            """)
+            if token:
+                logger.info("cap-token 已生成，验证通过")
+                time.sleep(1)
+                return
+            if not w.is_displayed():
+                logger.info("cap-widget 已隐藏，验证通过")
+                return
+        except Exception:
+            break
+        time.sleep(0.25)
+    logger.warning("等待验证通过超时，签到可能未完成（检查网络/代理或验证码是否被拦截）")
 
 
 def sign_in_account(user, pwd, debug=False, headless=False):
@@ -688,17 +688,9 @@ def sign_in_account(user, pwd, debug=False, headless=False):
                                     if (t.indexOf(words[k]) >= 0) { hit = true; break; }
                                 }
                                 if (!hit) { continue; }
-                                var p = el;
-                                while (p && p !== document.body) {
-                                    var tag = p.tagName;
-                                    var cls = (typeof p.className === 'string') ? p.className : '';
-                                    if (tag === 'BUTTON' || tag === 'A'
-                                        || /btn|button|去签到|领取/.test(cls)
-                                        || p.getAttribute('role') === 'button') {
-                                        return p;
-                                    }
-                                    p = p.parentElement;
-                                }
+                                // 实测：真实点击热区在"去签到"叶子 span(.badge) 上；
+                                // 点整个 button 的中心落在右侧空白区，不会弹出奖励弹窗。
+                                // 因此直接返回叶子节点，让 ActionChains 点它的中心。
                                 return el;
                             }
                             return null;
