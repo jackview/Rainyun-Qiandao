@@ -717,14 +717,50 @@ def sign_in_account(user, pwd, debug=False, headless=False):
                         logger.info("点击签到入口（去签到/领取奖励），使用真实鼠标点击")
                         # 真实鼠标点击：JS click() 不触发 Vue 弹窗时改用 ActionChains
                         from selenium.webdriver.common.action_chains import ActionChains
+
+                        # 弹窗是否已出现（复用 select_daily_reward 的可见性判定思路，
+                        # 但这里用轻量版：查可见的 daily-check-in modal）
+                        def reward_modal_visible(d):
+                            try:
+                                return bool(d.execute_script(r"""
+                                    var ms = document.querySelectorAll('.modal.daily-check-in-modal, .modal .daily-check-in__reward');
+                                    for (var i = 0; i < ms.length; i++) {
+                                        var r = ms[i].getBoundingClientRect();
+                                        var st = getComputedStyle(ms[i]);
+                                        if (r.width > 100 && r.height > 40 && r.bottom > 0
+                                            && st.display !== 'none' && st.visibility !== 'hidden') return true;
+                                    }
+                                    return false;
+                                """))
+                            except Exception:
+                                return False
+
                         clicked = False
-                        try:
-                            ActionChains(driver).move_to_element(earn).pause(0.4).click().perform()
-                            clicked = True
-                        except Exception as ac_err:
-                            logger.warning("ActionChains 点击失败，回退 JS 点击: %s", ac_err)
-                            driver.execute_script("arguments[0].click();", earn)
-                            clicked = True
+                        # 重试链：真实点击 → 确认弹窗 → JS click → 真实点击。
+                        # headless 下 ActionChains 偶发不命中热区（2026-12-14 日志），
+                        # 而 JS click 实测能触发 BootstrapVue 弹窗，两者互补。
+                        for attempt, do_js in enumerate([False, True, False], 1):
+                            try:
+                                if do_js:
+                                    driver.execute_script("arguments[0].click();", earn)
+                                    logger.info("第 %d 次尝试：JS click", attempt)
+                                else:
+                                    ActionChains(driver).move_to_element(earn).pause(0.4).click().perform()
+                                    logger.info("第 %d 次尝试：ActionChains 真实点击", attempt)
+                                clicked = True
+                            except Exception as ac_err:
+                                logger.warning("第 %d 次点击失败: %s", attempt, ac_err)
+                                continue
+                            # 点完等弹窗，出现就进入奖励选择
+                            try:
+                                WebDriverWait(driver, 4, poll_frequency=0.3).until(
+                                    lambda d: reward_modal_visible(d))
+                                logger.info("点击后奖励弹窗已出现")
+                                break
+                            except TimeoutException:
+                                logger.info("第 %d 次点击后弹窗未出现", attempt)
+                        else:
+                            logger.warning("三次点击均未弹出奖励弹窗，继续后续流程兜底")
 
                         # --- 新版改动：点击赚取积分后会弹出“选择今日奖励”弹窗 ---
                         # 每天可任选一种奖励（500 积分 / 抽奖券×1），这里固定选 500 积分
