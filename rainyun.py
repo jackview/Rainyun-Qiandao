@@ -391,39 +391,34 @@ def select_daily_reward(driver, wait):
             "var e=document.querySelector(\"[data-ry-pick='1']\");var r=e.getBoundingClientRect();"
             "return [Math.round(r.x),Math.round(r.y),Math.round(r.width),Math.round(r.height)];")
         logger.info("500积分卡片矩形: %s", rect)
-        ActionChains(driver).move_to_element(target).pause(0.4).click().perform()
-        logger.info("已真实点击 500 积分卡片")
+        # headless 下 ActionChains 真实点击偶发不命中（与签到入口同一问题），
+        # JS click 实测可靠触发签到请求，优先用 JS click。
+        driver.execute_script("arguments[0].click();", target)
+        logger.info("已 JS 点击 500 积分卡片")
         time.sleep(1.5)
+        # 兜底：若点击后既没出现 cap 验证、卡片仍在，再真实点击一次
+        try:
+            still_pick = driver.execute_script(
+                "return !!document.querySelector('[data-ry-pick=\'1\']');")
+            if still_pick and not driver.find_elements(By.CSS_SELECTOR, "cap-widget"):
+                ActionChains(driver).move_to_element(target).pause(0.3).click().perform()
+                logger.info("已 ActionChains 兜底点击 500 积分卡片")
+                time.sleep(1.0)
+        except Exception:
+            pass
     except Exception as e:
         logger.warning("点击 500 积分卡片失败: %s", e)
 
-    # 若弹窗仍在，尝试点击确认/领取按钮（部分版本点卡片后需二次确认）
+    # 实测：点 500 卡片后直接进入站内人机验证（cap-widget），无需二次确认。
+    # 旧版"确认按钮"逻辑 words 含"领取"，会误点到背景的"领取消费积分"链接，已删除。
+    #
+    # 关键时序：cap-widget 验证通过后签到请求才会发出、弹窗才会关闭。
+    # 旧版在外层才做验证，这里先傻等 8 秒弹窗关闭（验证没做永远等不到），浪费且状态混乱。
+    # 现在当场做验证，再做后续等待；外层 handle_click_verify_popup 作为二次兜底。
     try:
-        confirm_text = driver.execute_script(r"""
-            var words = ['确定','确认','领取','提交','马上领取','立即领取'];
-            var all = Array.from(document.querySelectorAll('button,[role=button],a'));
-            for (var i = 0; i < all.length; i++) {
-                var e = all[i];
-                if (!e.offsetParent) continue;
-                var r = e.getBoundingClientRect();
-                if (r.width < 30 || r.height < 20) continue;
-                var t = (e.textContent || '').replace(/\s+/g, '').trim();
-                for (var k = 0; k < words.length; k++) {
-                    if (t.indexOf(words[k]) >= 0) { e.setAttribute('data-ry-confirm','1'); return t; }
-                }
-            }
-            return null;
-        """)
-        if confirm_text:
-            try:
-                btn = driver.find_element(By.CSS_SELECTOR, "[data-ry-confirm='1']")
-                ActionChains(driver).move_to_element(btn).pause(0.3).click().perform()
-                logger.info("已点击确认按钮: %s", confirm_text)
-                time.sleep(1.5)
-            except Exception as e:
-                logger.warning("点击确认按钮失败: %s", e)
-    except Exception:
-        pass
+        handle_click_verify_popup(driver, wait)
+    except Exception as e:
+        logger.warning(f"奖励弹窗内人机验证处理出错（继续执行）: {e}")
 
     # 用可见性等待弹窗关闭（不再用 textContent 误判）
     try:
@@ -463,11 +458,21 @@ def handle_click_verify_popup(driver, wait):
     interaction checks）。必须用 ActionChains 发真实指针事件。
     """
     def find_widget(d):
+        # Web Component 的 is_displayed() 对 shadow DOM 元素判定不可靠，
+        # 用 JS 读 getBoundingClientRect + computedStyle 判断真实可见。
         try:
             for w in d.find_elements(By.CSS_SELECTOR, "cap-widget"):
                 try:
-                    sz = w.size or {}
-                    if w.is_displayed() and sz.get("width", 0) > 50:
+                    vis = d.execute_script(r"""
+                        var w = arguments[0];
+                        if (!w) return false;
+                        var r = w.getBoundingClientRect();
+                        var st = window.getComputedStyle(w);
+                        return r.width > 50 && r.height > 20
+                            && st.display !== 'none' && st.visibility !== 'hidden'
+                            && r.bottom > 0 && r.top < window.innerHeight;
+                    """, w)
+                    if vis:
                         return w
                 except Exception:
                     continue
