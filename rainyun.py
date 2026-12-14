@@ -297,16 +297,14 @@ def select_daily_reward(driver, wait):
     # 注意：Vuetify 弹窗常用 position:fixed 挂在 body 下，offsetParent 恒为 null，
     # 不能再用 offsetParent 判断，改用 rect 在视口内 + visibility/display。
     FIND_POPUP_JS = r"""
-        var all = Array.from(document.querySelectorAll('*'));
-        for (var i = 0; i < all.length; i++) {
-            var el = all[i];
-            var t = (el.textContent || '').replace(/\s+/g, '');
-            if (t.indexOf('选择今日奖励') < 0) continue;
-            var r = el.getBoundingClientRect();
-            var st = getComputedStyle(el);
-            if (r.width > 120 && r.height > 120 && r.bottom > 0 && r.right > 0
-                && r.top < window.innerHeight && r.left < window.innerWidth
-                && st.visibility !== 'hidden' && st.display !== 'none') return el;
+        var ms = Array.from(document.querySelectorAll('.modal.fade.show, .modal[style*="display: block"]'));
+        for (var i = 0; i < ms.length; i++) {
+            var m = ms[i];
+            if ((m.textContent || '').indexOf('选择今日奖励') < 0) continue;
+            var r = m.getBoundingClientRect();
+            var st = getComputedStyle(m);
+            if (r.width > 200 && r.height > 200
+                && st.visibility !== 'hidden' && st.display !== 'none') return m;
         }
         return null;
     """
@@ -721,13 +719,20 @@ def sign_in_account(user, pwd, debug=False, headless=False):
                         # 弹窗是否已出现（复用 select_daily_reward 的可见性判定思路，
                         # 但这里用轻量版：查可见的 daily-check-in modal）
                         def reward_modal_visible(d):
+                            """严格判定奖励弹窗真正可见（.modal.fade.show + 标题 + 尺寸）。
+
+                            旧版用 reward 卡片尺寸判断，headless 下误报（日志 8ms 就报"已出现"），
+                            使 ActionChains 被误判成功、JS click 兜底没机会执行。
+                            """
                             try:
                                 return bool(d.execute_script(r"""
-                                    var ms = document.querySelectorAll('.modal.daily-check-in-modal, .modal .daily-check-in__reward');
+                                    var ms = document.querySelectorAll('.modal.fade.show, .modal[style*="display: block"]');
                                     for (var i = 0; i < ms.length; i++) {
-                                        var r = ms[i].getBoundingClientRect();
-                                        var st = getComputedStyle(ms[i]);
-                                        if (r.width > 100 && r.height > 40 && r.bottom > 0
+                                        var m = ms[i];
+                                        if ((m.textContent || '').indexOf('选择今日奖励') < 0) continue;
+                                        var r = m.getBoundingClientRect();
+                                        var st = getComputedStyle(m);
+                                        if (r.width > 200 && r.height > 200
                                             && st.display !== 'none' && st.visibility !== 'hidden') return true;
                                     }
                                     return false;
@@ -739,7 +744,7 @@ def sign_in_account(user, pwd, debug=False, headless=False):
                         # 重试链：真实点击 → 确认弹窗 → JS click → 真实点击。
                         # headless 下 ActionChains 偶发不命中热区（2026-12-14 日志），
                         # 而 JS click 实测能触发 BootstrapVue 弹窗，两者互补。
-                        for attempt, do_js in enumerate([False, True, False], 1):
+                        for attempt, do_js in enumerate([True, False, True], 1):
                             try:
                                 if do_js:
                                     driver.execute_script("arguments[0].click();", earn)
@@ -751,7 +756,8 @@ def sign_in_account(user, pwd, debug=False, headless=False):
                             except Exception as ac_err:
                                 logger.warning("第 %d 次点击失败: %s", attempt, ac_err)
                                 continue
-                            # 点完等弹窗，出现就进入奖励选择
+                            # 点完等弹窗：先留 0.6s 让 Vue 动画稳定，再轮询避免过渡态误判
+                            time.sleep(0.6)
                             try:
                                 WebDriverWait(driver, 4, poll_frequency=0.3).until(
                                     lambda d: reward_modal_visible(d))
