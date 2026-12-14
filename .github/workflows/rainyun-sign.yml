@@ -39,13 +39,20 @@ jobs:
       
       - name: 安装 ChromeDriver 
         uses: nanasess/setup-chromedriver@v2
+
+      # Cap 的 PoW 需要在有头浏览器中完成；headless 下签到会被服务端拒绝。
+      # 安装 Xvfb 提供虚拟显示（1280x1024，需大于脚本窗口 1260x900）。
+      - name: 安装 Xvfb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
       
       - name: 确保temp目录存在
         run: mkdir -p temp
       
       - name: 执行签到脚本
        # 开启debug查看完整过程
-        run: python rainyun.py
+        run: xvfb-run -a -s "-screen 0 1280x1024x24" python rainyun.py
         env:
           # 请在GitHub仓库的Settings > Secrets and variables > Actions中设置这些密钥
           RAINYUN_USER: ${{ secrets.RAINYUN_USER }}
@@ -79,7 +86,8 @@ jobs:
           PUSH_KEY: ${{ secrets.PUSH_KEY }}  # Server 酱密钥（兼容旧版/Turbo版）
           
           # 设置无头模式环境变量
-          HEADLESS: "true"
+          # Cap PoW 需有头模式；配合上方 xvfb-run 使用虚拟显示
+          HEADLESS: "false"
           # 启用调试日志
           DEBUG: "false"
           # 确保使用系统路径中的ChromeDriver

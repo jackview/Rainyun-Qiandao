@@ -49,15 +49,74 @@ except ImportError:
         pass
 
 
+def _apply_stealth(driver):
+    """干净模式：只清理 ChromeDriver 注入的 cdc_/$cdc_ 标记。
+
+    参考 chizw/Rainyun-Qiandao 实测：Cap 的 PoW 会检测运行环境，注入
+    stealth/指纹脚本或伪造 UA/navigator 属性会让 PoW 结果被服务端拒绝
+    （点得到验证按钮、widget 短暂消失，但签到请求没发出、积分不变）。
+    原生 UA 与内核一致才可通过，因此这里只删除 cdc_ 标记，不做任何伪造。
+    """
+    try:
+        cleanup_js = r"""
+        (function () {
+          function clean() {
+            try {
+              Object.keys(window).forEach(function (k) {
+                if (k.indexOf('cdc_') === 0 || k.indexOf('$cdc_') === 0) {
+                  try { delete window[k]; } catch (e) {}
+                }
+              });
+            } catch (e) {}
+            try {
+              Object.keys(document).forEach(function (k) {
+                if (k.indexOf('cdc_') === 0 || k.indexOf('$cdc_') === 0) {
+                  try { delete document[k]; } catch (e) {}
+                }
+              });
+            } catch (e) {}
+          }
+          clean();
+          setTimeout(clean, 0);
+          setTimeout(clean, 100);
+          setInterval(clean, 500);
+          document.addEventListener('DOMContentLoaded', clean);
+        })();
+        """
+        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": cleanup_js})
+    except Exception as e:
+        print("cleanup script 注入失败: %s" % e)
+
+
 def init_selenium(debug=False, headless=False):
     ops = webdriver.ChromeOptions()
-    if headless or os.environ.get("GITHUB_ACTIONS", "false") == "true":
-        for option in ['--headless', '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu']:
+    if headless:
+        # 仅在显式要求时加 headless；CI 已改 xvfb-run 有头模式，因为
+        # Cap 的 PoW 在 headless 下无法完成（chizw 实测结论）。
+        for option in ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu']:
             ops.add_argument(option)
-    ops.add_argument('--window-size=1920,1080')
+    ops.add_argument('--no-sandbox')
+    ops.add_argument('--disable-dev-shm-usage')
+    ops.add_argument('--disable-extensions')
+    ops.add_argument('--disable-plugins')
+    # 窗口必须小于 Xvfb 屏幕（1280x1024）：超出会被 Cap redeem 服务端 403
+    ops.add_argument('--window-size=1260,900')
     ops.add_argument('--disable-blink-features=AutomationControlled')
     ops.add_argument('--no-proxy-server')
+    # 中文环境与真实浏览器一致，避免语言指纹与 Cap 采集环境冲突
     ops.add_argument('--lang=zh-CN')
+    ops.add_argument('--accept-lang=zh-CN,zh')
+    # 禁后台节流：Cap instrumentation 脚本运行在隐藏 iframe，节流会
+    # 导致脚本 20s 内不应答 -> Instrumentation timed out（必须常开）
+    ops.add_argument('--disable-background-timer-throttling')
+    ops.add_argument('--disable-backgrounding-occluded-windows')
+    ops.add_argument('--disable-renderer-backgrounding')
+    ops.add_argument('--disable-features=CalculateNativeWinOcclusion')
+    # 采集浏览器 console 日志：Cap 的 PoW 失败以 error 事件暴露
+    try:
+        ops.set_capability("goog:loggingPrefs", {"browser": "ALL"})
+    except Exception:
+        pass
     
     is_github_actions = os.environ.get("GITHUB_ACTIONS", "false") == "true"
     if debug and not is_github_actions:
@@ -558,7 +617,8 @@ def handle_click_verify_popup(driver, wait):
         return
 
     # 等待验证通过：data-state=done / cap-token 有值 / widget 消失或不可见
-    for _ in range(80):
+    # 最多约 120s：Cap PoW 在 CI 上实测 13~35s，80 轮(20s)不够
+    for _ in range(480):
         try:
             ws = driver.find_elements(By.CSS_SELECTOR, "cap-widget")
             if not ws:
@@ -613,10 +673,9 @@ def sign_in_account(user, pwd, debug=False, headless=False):
         # 临时将 driver 设为全局，供 process_captcha 使用
         globals()['driver'] = driver 
         
-        try:
-            with open("stealth.min.js", mode="r") as f: js = f.read()
-            driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": js})
-        except: pass
+        # chizw 实测：完整 stealth.min.js / 指纹伪造会让 Cap PoW 被拒。
+        # 只清 ChromeDriver 的 cdc_ 标记，保持原生 UA 与内核一致。
+        _apply_stealth(driver)
         
         logger.info("发起登录请求")
         driver.get("https://app.rainyun.com/auth/login")
@@ -860,7 +919,9 @@ if __name__ == "__main__":
     is_github_actions = os.environ.get("GITHUB_ACTIONS", "false") == "true"
     debug = os.environ.get('DEBUG', 'false').lower() == 'true'
     headless = os.environ.get('HEADLESS', 'false').lower() == 'true'
-    if is_github_actions: headless = True
+    # xvfb-run 提供虚拟显示，CI 上用有头模式完成 Cap PoW
+    if is_github_actions and os.environ.get("DISPLAY"):
+        headless = False
     
     logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
     logger = logging.getLogger(__name__)
