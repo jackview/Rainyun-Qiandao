@@ -297,16 +297,18 @@ def select_daily_reward(driver, wait):
     # 注意：Vuetify 弹窗常用 position:fixed 挂在 body 下，offsetParent 恒为 null，
     # 不能再用 offsetParent 判断，改用 rect 在视口内 + visibility/display。
     FIND_POPUP_JS = r"""
-        var ms = Array.from(document.querySelectorAll('.modal.fade.show, .modal[style*="display: block"]'));
-        for (var i = 0; i < ms.length; i++) {
-            var m = ms[i];
-            if ((m.textContent || '').indexOf('选择今日奖励') < 0) continue;
-            var r = m.getBoundingClientRect();
-            var st = getComputedStyle(m);
-            if (r.width > 200 && r.height > 200
-                && st.visibility !== 'hidden' && st.display !== 'none') return m;
-        }
-        return null;
+        (function() {
+            var ms = Array.from(document.querySelectorAll('.modal.fade.show, .modal[style*="display: block"]'));
+            for (var i = 0; i < ms.length; i++) {
+                var m = ms[i];
+                if ((m.textContent || '').indexOf('选择今日奖励') < 0) continue;
+                var r = m.getBoundingClientRect();
+                var st = getComputedStyle(m);
+                if (r.width > 200 && r.height > 200
+                    && st.visibility !== 'hidden' && st.display !== 'none') return m;
+            }
+            return null;
+        })()
     """
 
     def popup_open(d):
